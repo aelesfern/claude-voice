@@ -40,11 +40,26 @@ python voice.py --list-devices
 
 # Record using a specific input device
 python voice.py --device 3
+
+# Daemon mode: persistent push-to-talk (hold key to record, release to transcribe+paste)
+python voice.py --daemon
+
+# Daemon with Right Alt as PTT key
+python voice.py --daemon --ptt-key ralt
+
+# Daemon without auto-Enter (paste only)
+python voice.py --daemon --no-enter
+
+# Daemon with specific device and language
+python voice.py --daemon --device 3 --lang en
 ```
 
 ## Architecture
 
-Single-file CLI (`voice.py`) with a linear pipeline:
+Single-file CLI (`voice.py`) with two modes:
+
+### One-shot mode (default)
+Linear pipeline: audio input → transcription → output routing.
 
 1. **Audio input** — either mic recording via `sounddevice` (streams chunks until Enter) or a file path argument
 2. **Transcription** — sends audio to Groq Whisper API (`whisper-large-v3-turbo`)
@@ -52,6 +67,14 @@ Single-file CLI (`voice.py`) with a linear pipeline:
    - Pipe text to `claude -p` (default)
    - Print transcription only (`-t`)
    - Copy to system clipboard (`-c`)
+
+### Daemon mode (`--daemon`)
+Persistent push-to-talk loop. State machine: `IDLE → RECORDING → TRANSCRIBING → PASTING → IDLE`.
+
+- **pynput Listener thread** detects PTT key press/release, starts/stops audio stream
+- **Worker thread** (per utterance): audio → WAV → Groq API → clipboard → simulate Ctrl+V + Enter
+- PTT key is suppressed on Windows via `win32_event_filter` to prevent it reaching the focused app
+- PTT key options: `rctrl` (default), `ralt`, `scroll_lock`, `pause`
 
 Key constants at module top: `GROQ_TRANSCRIPTION_URL`, `GROQ_MODEL`, `SUPPORTED_FORMATS`, `SAMPLE_RATE`.
 

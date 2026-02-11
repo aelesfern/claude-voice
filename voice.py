@@ -10,6 +10,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from datetime import datetime
+from enum import Enum
 from pathlib import Path
 
 import numpy as np
@@ -25,12 +28,15 @@ SAMPLE_RATE = 16000
 CHANNELS = 1
 
 
+class TranscriptionError(Exception):
+    pass
+
+
 def get_api_key():
     load_dotenv()
     key = os.getenv("GROQ_API_KEY")
     if not key:
-        print("Error: GROQ_API_KEY not set. Add it to .env or export it.", file=sys.stderr)
-        sys.exit(1)
+        raise ValueError("GROQ_API_KEY not set. Add it to .env or export it.")
     return key
 
 
@@ -103,8 +109,7 @@ def transcribe(file_path, api_key, lang="es"):
         )
 
     if resp.status_code != 200:
-        print(f"Groq API error ({resp.status_code}): {resp.text}", file=sys.stderr)
-        sys.exit(1)
+        raise TranscriptionError(f"Groq API error ({resp.status_code}): {resp.text}")
 
     return resp.json()["text"]
 
@@ -128,7 +133,223 @@ def copy_to_clipboard(text):
         subprocess.run(["pbcopy"], input=text.encode(), check=True)
     else:
         subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode(), check=True)
-    print("Transcription copied to clipboard.")
+
+
+# ---------------------------------------------------------------------------
+# Daemon mode (push-to-talk)
+# ---------------------------------------------------------------------------
+
+class DaemonState(Enum):
+    IDLE = "idle"
+    RECORDING = "recording"
+    TRANSCRIBING = "transcribing"
+    PASTING = "pasting"
+
+
+PTT_KEY_MAP = {
+    "rctrl": ("Key.ctrl_r", 0xA3),
+    "ralt": ("Key.alt_r", 0xA5),
+    "scroll_lock": ("Key.scroll_lock", 0x91),
+    "pause": ("Key.pause", 0x13),
+}
+
+PTT_KEY_LABELS = {
+    "rctrl": "Right Ctrl",
+    "ralt": "Right Alt",
+    "scroll_lock": "Scroll Lock",
+    "pause": "Pause",
+}
+
+
+def print_status(msg):
+    ts = datetime.now().strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}")
+
+
+def resolve_ptt_key(key_name):
+    """Map CLI key name to pynput Key object."""
+    from pynput.keyboard import Key
+
+    mapping = {
+        "rctrl": Key.ctrl_r,
+        "ralt": Key.alt_r,
+        "scroll_lock": Key.scroll_lock,
+        "pause": Key.pause,
+    }
+    return mapping[key_name]
+
+
+def _transcribe_and_paste(chunks, api_key, lang, state, lock, controller, auto_enter):
+    """Worker: audio → WAV → Groq → clipboard → paste → enter."""
+    tmp_path = None
+    try:
+        audio = np.concatenate(chunks, axis=0)
+        duration = len(audio) / SAMPLE_RATE
+
+        if duration < 0.3:
+            print_status("Too short, skipped.")
+            return
+
+        print_status(f"Transcribing... ({duration:.1f}s audio)")
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+        save_wav(audio, tmp_path)
+
+        text = transcribe(tmp_path, api_key, lang=lang)
+
+        if not text or not text.strip():
+            print_status("Empty transcription, skipped.")
+            return
+
+        print_status(f"> {text}")
+
+        with lock:
+            state["current"] = DaemonState.PASTING
+
+        copy_to_clipboard(text)
+        time.sleep(0.05)
+
+        from pynput.keyboard import Key as PKey
+        controller.press(PKey.ctrl_l)
+        controller.tap("v")
+        controller.release(PKey.ctrl_l)
+
+        if auto_enter:
+            time.sleep(0.05)
+            controller.tap(PKey.enter)
+            print_status("Pasted + Enter")
+        else:
+            print_status("Pasted (no Enter)")
+
+    except TranscriptionError as e:
+        print_status(f"Transcription error: {e}")
+    except Exception as e:
+        print_status(f"Error: {e}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        with lock:
+            state["current"] = DaemonState.IDLE
+        print_status("Ready")
+
+
+def daemon_mode(api_key, lang, device, ptt_key_name, auto_enter):
+    """Run persistent push-to-talk loop."""
+    from pynput import keyboard
+
+    ptt_key = resolve_ptt_key(ptt_key_name)
+    ptt_vk = PTT_KEY_MAP[ptt_key_name][1]
+    controller = keyboard.Controller()
+
+    state = {"current": DaemonState.IDLE}
+    lock = threading.Lock()
+    shutdown_event = threading.Event()
+    audio_chunks = []
+    stream_ref = {"stream": None}
+
+    dev_label = "default" if device is None else str(device)
+    if device is not None:
+        dev_info = sd.query_devices(device)
+        dev_label = f"{device}: {dev_info['name']}"
+
+    print("Claude Voice Daemon")
+    print(f"  PTT key:  {PTT_KEY_LABELS[ptt_key_name]}")
+    print(f"  Language: {lang}")
+    print(f"  Device:   {dev_label}")
+    print(f"  Press Ctrl+C to quit.\n")
+    print_status("Ready")
+
+    def audio_callback(indata, frames, time_info, status):
+        if status:
+            print(f"  [{status}]", file=sys.stderr)
+        audio_chunks.append(indata.copy())
+
+    def on_press(key):
+        if shutdown_event.is_set():
+            return False
+        try:
+            if key != ptt_key:
+                return
+        except AttributeError:
+            return
+
+        with lock:
+            if state["current"] != DaemonState.IDLE:
+                return
+            state["current"] = DaemonState.RECORDING
+
+        audio_chunks.clear()
+        stream = sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=CHANNELS,
+            dtype="float32",
+            device=device,
+            callback=audio_callback,
+        )
+        stream.start()
+        stream_ref["stream"] = stream
+        print_status("Recording...")
+
+    def on_release(key):
+        if shutdown_event.is_set():
+            return False
+        try:
+            if key != ptt_key:
+                return
+        except AttributeError:
+            return
+
+        with lock:
+            if state["current"] != DaemonState.RECORDING:
+                return
+            state["current"] = DaemonState.TRANSCRIBING
+
+        stream = stream_ref["stream"]
+        if stream:
+            stream.stop()
+            stream.close()
+            stream_ref["stream"] = None
+
+        chunks_copy = list(audio_chunks)
+        audio_chunks.clear()
+
+        worker = threading.Thread(
+            target=_transcribe_and_paste,
+            args=(chunks_copy, api_key, lang, state, lock, controller, auto_enter),
+            daemon=True,
+        )
+        worker.start()
+
+    def win32_event_filter(msg, data):
+        if data.vkCode == ptt_vk:
+            listener._suppress = True
+        else:
+            listener._suppress = False
+        return True
+
+    listener_kwargs = {
+        "on_press": on_press,
+        "on_release": on_release,
+    }
+    if sys.platform == "win32":
+        listener_kwargs["win32_event_filter"] = win32_event_filter
+
+    listener = keyboard.Listener(**listener_kwargs)
+    listener.start()
+
+    try:
+        shutdown_event.wait()
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+    finally:
+        shutdown_event.set()
+        stream = stream_ref["stream"]
+        if stream:
+            stream.stop()
+            stream.close()
+        listener.stop()
 
 
 def build_parser():
@@ -176,19 +397,53 @@ def build_parser():
         default=None,
         help="Audio input device index (see --list-devices).",
     )
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Run in persistent push-to-talk mode.",
+    )
+    parser.add_argument(
+        "--ptt-key",
+        default="rctrl",
+        choices=["rctrl", "ralt", "scroll_lock", "pause"],
+        help="Push-to-talk key for daemon mode (default: rctrl).",
+    )
+    parser.add_argument(
+        "--no-enter",
+        action="store_true",
+        help="Paste text but don't auto-press Enter (daemon mode).",
+    )
     return parser
 
 
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    api_key = get_api_key()
-    tmp_file = None
 
     if args.list_devices:
         list_devices()
         sys.exit(0)
 
+    try:
+        api_key = get_api_key()
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.daemon:
+        conflicts = []
+        if args.transcribe_only:
+            conflicts.append("-t/--transcribe-only")
+        if args.clipboard:
+            conflicts.append("-c/--clipboard")
+        if args.file:
+            conflicts.append("file argument")
+        if conflicts:
+            parser.error(f"--daemon conflicts with: {', '.join(conflicts)}")
+        daemon_mode(api_key, args.lang, args.device, args.ptt_key, not args.no_enter)
+        return
+
+    tmp_file = None
     try:
         if args.file:
             audio_path = Path(args.file)
@@ -213,9 +468,13 @@ def main():
 
         if args.clipboard:
             copy_to_clipboard(text)
+            print("Transcription copied to clipboard.")
         elif not args.transcribe_only:
             send_to_claude(text, continue_session=args.continue_session, cwd=args.cwd)
 
+    except TranscriptionError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     finally:
         if tmp_file and os.path.exists(tmp_file):
             os.unlink(tmp_file)
