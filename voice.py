@@ -34,21 +34,36 @@ def get_api_key():
     return key
 
 
-def record_mic():
+def list_devices():
+    """Print available audio input devices and exit."""
+    devices = sd.query_devices()
+    print("Available input devices:\n")
+    for i, dev in enumerate(devices):
+        if dev["max_input_channels"] > 0:
+            default = " (default)" if i == sd.default.device[0] else ""
+            print(f"  {i}: {dev['name']} ({dev['max_input_channels']}ch, {int(dev['default_samplerate'])}Hz){default}")
+    print(f"\nUse --device <id> to select a device.")
+
+
+def record_mic(device=None):
     """Record from microphone until Enter is pressed. Returns audio as numpy array."""
     chunks = []
-    stop_event = threading.Event()
 
     def callback(indata, frames, time_info, status):
         if status:
             print(f"  [{status}]", file=sys.stderr)
         chunks.append(indata.copy())
 
+    if device is not None:
+        dev_info = sd.query_devices(device)
+        print(f"Using device {device}: {dev_info['name']}")
+
     print("Recording... press Enter to stop.")
     stream = sd.InputStream(
         samplerate=SAMPLE_RATE,
         channels=CHANNELS,
         dtype="float32",
+        device=device,
         callback=callback,
     )
     stream.start()
@@ -150,6 +165,17 @@ def build_parser():
         default="es",
         help="Language code for transcription (default: es).",
     )
+    parser.add_argument(
+        "--list-devices",
+        action="store_true",
+        help="List available audio input devices and exit.",
+    )
+    parser.add_argument(
+        "--device",
+        type=int,
+        default=None,
+        help="Audio input device index (see --list-devices).",
+    )
     return parser
 
 
@@ -158,6 +184,10 @@ def main():
     args = parser.parse_args()
     api_key = get_api_key()
     tmp_file = None
+
+    if args.list_devices:
+        list_devices()
+        sys.exit(0)
 
     try:
         if args.file:
@@ -170,7 +200,7 @@ def main():
                 sys.exit(1)
             file_to_transcribe = str(audio_path)
         else:
-            audio = record_mic()
+            audio = record_mic(device=args.device)
             tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
             tmp_file = tmp.name
             tmp.close()
