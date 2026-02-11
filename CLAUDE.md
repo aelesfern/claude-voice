@@ -34,6 +34,12 @@ python voice.py --continue
 
 # Set transcription language (default: es)
 python voice.py --lang en
+
+# List available audio input devices
+python voice.py --list-devices
+
+# Record using a specific input device
+python voice.py --device 3
 ```
 
 ## Architecture
