@@ -74,7 +74,13 @@ Persistent push-to-talk loop. State machine: `IDLE → RECORDING → TRANSCRIBIN
 - **pynput Listener thread** detects PTT key press/release, starts/stops audio stream
 - **Worker thread** (per utterance): audio → WAV → Groq API → clipboard → simulate Ctrl+V + Enter
 - PTT key is suppressed on Windows via `win32_event_filter` to prevent it reaching the focused app
-- PTT key options: `rctrl` (default), `ralt`, `scroll_lock`, `pause`
+- PTT key options via `--ptt-key`:
+  | Value          | Key          | VK code | Notes                              |
+  |----------------|--------------|---------|------------------------------------|
+  | `rctrl`        | Right Ctrl   | `0xA3`  | Default. Suppressed on Windows.    |
+  | `ralt`         | Right Alt    | `0xA5`  | Good alternative if RCtrl conflicts.|
+  | `scroll_lock`  | Scroll Lock  | `0x91`  | Inert in most terminals.           |
+  | `pause`        | Pause/Break  | `0x13`  | Inert in most terminals.           |
 
 Key constants at module top: `GROQ_TRANSCRIPTION_URL`, `GROQ_MODEL`, `SUPPORTED_FORMATS`, `SAMPLE_RATE`.
 
