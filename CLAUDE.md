@@ -6,53 +6,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 claude-voice is a CLI tool that provides a voice interface for Claude Code. It records audio from the microphone (or accepts audio files), transcribes via Groq's Whisper API, and pipes the transcription into `claude -p` for processing.
 
-## Setup
+## Setup & Usage
 
-```bash
-pip install -r requirements.txt
-```
-
-Requires a `GROQ_API_KEY` in `.env` or exported as an environment variable.
-
-## Usage
-
-```bash
-# Record from mic, transcribe, send to Claude Code
-python voice.py
-
-# Transcribe an audio file and send to Claude Code
-python voice.py recording.mp3
-
-# Transcribe only (no Claude)
-python voice.py -t recording.wav
-
-# Copy transcription to clipboard
-python voice.py -c
-
-# Continue last Claude conversation
-python voice.py --continue
-
-# Set transcription language (default: es)
-python voice.py --lang en
-
-# List available audio input devices
-python voice.py --list-devices
-
-# Record using a specific input device
-python voice.py --device 3
-
-# Daemon mode: persistent push-to-talk (hold key to record, release to transcribe+paste)
-python voice.py --daemon
-
-# Daemon with Right Alt as PTT key
-python voice.py --daemon --ptt-key ralt
-
-# Daemon without auto-Enter (paste only)
-python voice.py --daemon --no-enter
-
-# Daemon with specific device and language
-python voice.py --daemon --device 3 --lang en
-```
+See [README.md](README.md) for installation, Groq API key setup, and full CLI usage.
 
 ## Architecture
 
