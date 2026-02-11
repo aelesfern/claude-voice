@@ -340,7 +340,8 @@ def daemon_mode(api_key, lang, device, ptt_key_name, auto_enter):
     listener.start()
 
     try:
-        shutdown_event.wait()
+        while not shutdown_event.is_set():
+            shutdown_event.wait(timeout=0.5)
     except KeyboardInterrupt:
         print("\nShutting down...")
     finally:
